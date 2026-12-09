@@ -19,6 +19,12 @@ final class FirmwareSimulator: SerialTransport {
     var stuckAddress: Int?
     /// Set to make the programmer ignore everything, like one that has crashed.
     var isDead = false
+    /// Commands (by first letter) the programmer swallows without replying.
+    var ignoredCommands: Set<Character> = []
+    /// Unsolicited lines sent before every reply, like a ready banner or stray debug output.
+    var chatter: [String] = []
+    /// When set, `L` is refused with this message.
+    var loadRejection: String?
 
     private(set) var sentCommands: [String] = []
     private(set) var rawWrites: [[UInt8]] = []
@@ -49,7 +55,7 @@ final class FirmwareSimulator: SerialTransport {
             incomingIndex += 1
             if incomingIndex == programSize {
                 state = .idle
-                replies.append("OK")
+                reply("OK")
             }
         case .idle:
             if byte == 0x1B {
@@ -70,6 +76,11 @@ final class FirmwareSimulator: SerialTransport {
         }
     }
 
+    private func reply(_ line: String) {
+        replies += chatter
+        replies.append(line)
+    }
+
     private func resetIncoming() {
         incoming = [UInt8](repeating: 0, count: incoming.count)
         incomingIndex = 0
@@ -77,42 +88,47 @@ final class FirmwareSimulator: SerialTransport {
 
     private func handle(_ command: String) {
         sentCommands.append(command)
+        if let first = command.first, ignoredCommands.contains(first) { return }
         switch command.first {
         case "I":
-            replies.append(#"{"version": "9.9.9", "free_heap": 123456, "uptime": 4242}"#)
+            reply(#"{"version": "9.9.9", "free_heap": 123456, "uptime": 4242}"#)
         case "L":
+            if let loadRejection {
+                reply("ERR \(loadRejection)")
+                return
+            }
             guard let size = Int(command.dropFirst()), size > 0 else {
-                replies.append("ERR Size is non-numeric")
+                reply("ERR Size is non-numeric")
                 return
             }
             guard size <= incoming.count else {
-                replies.append("ERR Size too large: \(size) (max is \(incoming.count))")
+                reply("ERR Size too large: \(size) (max is \(incoming.count))")
                 return
             }
             programSize = size
             resetIncoming()
             state = .filling
-            replies.append("GO_AHEAD")
+            reply("GO_AHEAD")
         case "B":
-            guard programSize > 0 else { replies.append("ERR No data to burn!"); return }
+            guard programSize > 0 else { reply("ERR No data to burn!"); return }
             guard programSize <= 32_768 - 256 else {
-                replies.append("ERR Image would overwrite reserved hours region")
+                reply("ERR Image would overwrite reserved hours region")
                 return
             }
             for address in 0..<programSize where address != stuckAddress {
                 eeprom[address] = incoming[address]
             }
-            replies.append("OK")
+            reply("OK")
         case "V":
-            guard programSize > 0 else { replies.append("ERR No data to verify!"); return }
+            guard programSize > 0 else { reply("ERR No data to verify!"); return }
             for address in 0..<programSize where eeprom[address] != incoming[address] {
-                replies.append(String(format: "ERR Mismatch at byte %d: expected 0x%02X, got 0x%02X",
+                reply(String(format: "ERR Mismatch at byte %d: expected 0x%02X, got 0x%02X",
                                       address, incoming[address], eeprom[address]))
                 return
             }
-            replies.append("OK Data verified successfully!")
+            reply("OK Data verified successfully!")
         default:
-            replies.append("ERR Unknown command: \(command) (use H for help)")
+            reply("ERR Unknown command: \(command) (use H for help)")
         }
     }
 }

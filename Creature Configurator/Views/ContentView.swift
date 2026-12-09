@@ -11,7 +11,7 @@ struct ContentView: View {
     var body: some View {
         ConfigForm(editor: editor)
             .navigationTitle(editor.config.productName.isEmpty ? "Creature Configurator" : editor.config.productName)
-            .navigationSubtitle(editor.fileURL?.lastPathComponent ?? "Not saved")
+            .navigationSubtitle(editor.source)
             .inspector(isPresented: $showsProgrammer) {
                 ProgrammerPanel(programmer: programmer, editor: editor)
                     .inspectorColumnWidth(min: 300, ideal: 340, max: 440)

@@ -47,6 +47,9 @@ struct AppCommands: Commands {
             Button("Program EEPROM") { programmer.program(editor.config) }
                 .keyboardShortcut("b")
                 .disabled(editor.hasErrors || programmer.selectedDevice == nil || programmer.isBusy)
+            Button("Read from Chip") { programmer.readChip(then: editor.loadFromChip) }
+                .keyboardShortcut("r")
+                .disabled(programmer.selectedDevice == nil || programmer.isBusy)
             Button("Cancel") { programmer.cancel() }
                 .keyboardShortcut(".")
                 .disabled(!programmer.isRunning)

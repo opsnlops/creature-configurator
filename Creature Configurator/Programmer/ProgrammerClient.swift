@@ -70,6 +70,7 @@ nonisolated struct ProgrammerClient {
 
     /// Loads, burns and verifies `image`, reporting each step as it starts.
     func program(_ image: [UInt8], onStep: (ProgrammingStep) -> Void = { _ in }) throws(ProgrammerError) {
+        try checkCancellation()
         guard !image.isEmpty else { throw .invalidImage("The image is empty.") }
         guard image.count <= EEPROMLayout.maxImageSize else {
             throw .invalidImage("The image is \(image.count) bytes; the most is \(EEPROMLayout.maxImageSize).")
@@ -117,6 +118,75 @@ nonisolated struct ProgrammerClient {
             throw error
         }
         guard reply.hasPrefix("OK") else { throw .unexpectedReply(reply) }
+    }
+
+    // MARK: Reading the chip
+
+    /// Reads the configuration image off the chip without writing to it.
+    ///
+    /// The firmware has no read command, but `V` compares the loaded buffer with the chip and reports
+    /// the first byte that differs, *including the chip's value*. So this loads a guess, runs `V`, fixes
+    /// the byte it names, and repeats until `V` says OK. Every byte before the reported one is known to
+    /// match, so each round settles at least one byte, and guesses of 0xFF (erased) come free. Once a
+    /// prefix is known, the image's own length bytes say how much more to read.
+    ///
+    /// `onProgress` gets the number of bytes known so far and the current read length.
+    func readImage(onProgress: (_ known: Int, _ length: Int) -> Void = { _, _ in }) throws(ProgrammerError) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0xFF, count: EEPROMLayout.headerSize)
+        var known = 0
+
+        while true {
+            onProgress(known, bytes.count)
+            try checkCancellation()
+
+            if let (index, actual) = try firstDifference(from: bytes) {
+                guard index >= known, index < bytes.count, bytes[index] != actual else {
+                    throw .unexpectedReply("V reported byte \(index) as 0x\(String(format: "%02X", actual)), "
+                                           + "which doesn't move the read forward")
+                }
+                bytes[index] = actual
+                known = index + 1 // everything before it matched, and now this one does too
+                continue
+            }
+
+            known = bytes.count
+            guard let next = EEPROMImage.nextReadLength(after: bytes), next > bytes.count else {
+                // The last byte read is the 0xFF or 0x00 that ends the custom strings, not part of the image.
+                if bytes.count > EEPROMLayout.headerSize, Array(bytes.prefix(4)) == EEPROMLayout.magic,
+                   let last = bytes.last, last == 0xFF || last == 0x00 {
+                    bytes.removeLast()
+                }
+                onProgress(bytes.count, bytes.count)
+                note("Read \(bytes.count) bytes from the chip")
+                return bytes
+            }
+            bytes += [UInt8](repeating: 0xFF, count: next - bytes.count)
+        }
+    }
+
+    /// Loads `guess` and runs `V`. Returns nil if the chip matches it, or the first byte that
+    /// doesn't and the chip's value there.
+    private func firstDifference(from guess: [UInt8]) throws(ProgrammerError) -> (index: Int, actual: UInt8)? {
+        try load(guess)
+        try sendCommand("V")
+        do throws(ProgrammerError) {
+            let reply = try awaitReply(to: "V", timeout: writeTimeout(guess.count))
+            guard reply.hasPrefix("OK") else { throw .unexpectedReply(reply) }
+            return nil
+        } catch {
+            guard case .rejected(_, let message) = error else { throw error }
+            guard let mismatch = Self.parseMismatch(message) else { throw .verifyFailed(message) }
+            return mismatch
+        }
+    }
+
+    /// Parses `Mismatch at byte 7: expected 0x01, got 0xFF` (from `verify_eeprom_data()`).
+    static func parseMismatch(_ message: String) -> (index: Int, actual: UInt8)? {
+        let pattern = /Mismatch at byte (\d+): expected 0x[0-9A-Fa-f]{2}, got 0x([0-9A-Fa-f]{2})/
+        guard let match = message.firstMatch(of: pattern),
+              let index = Int(match.1),
+              let actual = UInt8(match.2, radix: 16) else { return nil }
+        return (index, actual)
     }
 
     // MARK: Internals

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The inspector: pick the programmer, program the EEPROM, and watch it happen.
+/// The inspector: pick the programmer, program or read the EEPROM, and watch it happen.
 struct ProgrammerPanel: View {
 
     var programmer: ProgrammerModel
@@ -28,15 +28,19 @@ struct ProgrammerPanel: View {
             }
 
             Section("Progress") {
-                ForEach(ProgrammingStep.allCases, id: \.self) { step in
-                    StepRow(step: step, phase: programmer.phase)
+                if case .reading(let known, let length) = programmer.phase {
+                    ReadingRow(known: known, length: length)
+                } else {
+                    ForEach(ProgrammingStep.allCases, id: \.self) { step in
+                        StepRow(step: step, phase: programmer.phase)
+                    }
                 }
             }
 
             switch programmer.phase {
-            case .succeeded, .failed:
+            case .succeeded, .readSucceeded, .failed:
                 Section { ResultMessage(phase: programmer.phase) }
-            case .idle, .running:
+            case .idle, .running, .reading:
                 EmptyView()
             }
 
@@ -58,6 +62,10 @@ struct ProgrammerPanel: View {
         !editor.hasErrors && programmer.selectedDevice != nil && !programmer.isBusy
     }
 
+    private var canRead: Bool {
+        programmer.selectedDevice != nil && !programmer.isBusy
+    }
+
     @ViewBuilder
     private var programButton: some View {
         if programmer.isRunning {
@@ -70,16 +78,31 @@ struct ProgrammerPanel: View {
             .buttonStyle(.glass)
             .controlSize(.extraLarge)
         } else {
-            Button {
-                programmer.program(editor.config)
-            } label: {
-                Label("Program EEPROM", systemImage: "memorychip.fill")
-                    .frame(maxWidth: .infinity)
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button {
+                        programmer.readChip(then: editor.loadFromChip)
+                    } label: {
+                        Label("Read", systemImage: "arrow.up.doc")
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.extraLarge)
+                    .disabled(!canRead)
+                    .help(canRead ? "Read the configuration off the chip into the form (⌘R). Doesn't write to the chip."
+                                  : "Plug in the I2C EEPROM programmer.")
+
+                    Button {
+                        programmer.program(editor.config)
+                    } label: {
+                        Label("Program EEPROM", systemImage: "memorychip.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.extraLarge)
+                    .disabled(!canProgram)
+                    .help(programHelp)
+                }
             }
-            .buttonStyle(.glassProminent)
-            .controlSize(.extraLarge)
-            .disabled(!canProgram)
-            .help(programHelp)
         }
     }
 
@@ -106,6 +129,17 @@ private struct ResultMessage: View {
             } icon: {
                 Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
             }
+        case .readSucceeded(let name, let count, let date):
+            Label {
+                VStack(alignment: .leading) {
+                    Text("Read \(name.isEmpty ? "the configuration" : name) from the chip")
+                    Text("\(count) bytes at \(date.formatted(date: .omitted, time: .shortened))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } icon: {
+                Image(systemName: "arrow.up.doc.fill").foregroundStyle(.blue)
+            }
         case .failed(let error, _):
             Label {
                 VStack(alignment: .leading, spacing: 2) {
@@ -119,9 +153,26 @@ private struct ResultMessage: View {
             } icon: {
                 Image(systemName: "exclamationmark.octagon.fill").foregroundStyle(.red)
             }
-        case .idle, .running:
+        case .idle, .running, .reading:
             EmptyView()
         }
+    }
+}
+
+private struct ReadingRow: View {
+    let known: Int
+    let length: Int
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Reading the chip", systemImage: "arrow.up.doc")
+            ProgressView(value: Double(known), total: Double(max(length, 1)))
+            Text("\(known) of \(length) bytes so far")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .contentTransition(.numericText())
+        }
+        .animation(.snappy, value: known)
     }
 }
 
@@ -166,7 +217,7 @@ private struct StepRow: View {
     private var state: StepState {
         let current: ProgrammingStep
         switch phase {
-        case .idle:
+        case .idle, .reading, .readSucceeded:
             return .pending
         case .succeeded:
             return .done

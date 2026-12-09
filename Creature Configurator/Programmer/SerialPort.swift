@@ -17,7 +17,7 @@ nonisolated final class SerialPort: SerialTransport {
 
     let path: String
     private var fd: Int32
-    private var pending: [UInt8] = []
+    private var pending = LineBuffer()
 
     // <sys/ttycom.h> builds these with function-like macros, which Swift can't import.
     private static let TIOCEXCL: UInt = 0x2000_740D  // _IO('t', 13)
@@ -35,8 +35,10 @@ nonisolated final class SerialPort: SerialTransport {
         }
 
         do throws(ProgrammerError) {
-            // Keep other apps (Serial.app, screen) off the port while we're talking to it.
-            if ioctl(fd, Self.TIOCEXCL) == -1 { throw .portBusy(path: path) }
+            // Keep other apps (Serial.app, screen) off the port while we're talking to it. Best effort:
+            // a port someone else holds already failed to open with EBUSY above, and the sandbox
+            // refuses this on some devices (pseudo-terminals) with EPERM.
+            if ioctl(fd, Self.TIOCEXCL) == -1, errno == EBUSY { throw .portBusy(path: path) }
 
             var options = termios()
             guard tcgetattr(fd, &options) == 0 else { throw lastError("read the port settings") }
@@ -82,7 +84,7 @@ nonisolated final class SerialPort: SerialTransport {
     func readLine(timeout: Duration) throws(ProgrammerError) -> String? {
         let deadline = ContinuousClock.now + timeout
         while true {
-            if let line = takeLine() { return line }
+            if let line = pending.takeLine() { return line }
             let remaining = deadline - .now
             guard remaining > .zero else { return nil }
             guard try waitForInput(timeout: remaining) else { return nil }
@@ -94,27 +96,17 @@ nonisolated final class SerialPort: SerialTransport {
         guard fd >= 0 else { return }
         tcflush(fd, TCIFLUSH)
         try? readAvailable()
-        pending.removeAll()
+        pending = LineBuffer()
     }
 
     // MARK: Internals
-
-    /// Pulls one non-empty line out of `pending`, treating CR and LF alike.
-    private func takeLine() -> String? {
-        while let end = pending.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
-            let line = pending[..<end]
-            pending.removeSubrange(...end)
-            if !line.isEmpty { return String(decoding: line, as: UTF8.self) }
-        }
-        return nil
-    }
 
     private func readAvailable() throws(ProgrammerError) {
         var buffer = [UInt8](repeating: 0, count: 512)
         while true {
             let count = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
             if count > 0 {
-                pending += buffer[..<count]
+                pending.append(buffer[..<count])
                 continue
             }
             if count == 0 { throw .disconnected } // EOF: the device went away
@@ -147,5 +139,25 @@ nonisolated final class SerialPort: SerialTransport {
     private static func milliseconds(_ duration: Duration) -> Int32 {
         let (seconds, attoseconds) = duration.components
         return Int32(clamping: max(1, seconds * 1000 + attoseconds / 1_000_000_000_000_000))
+    }
+}
+
+/// Bytes received but not yet returned as lines. The firmware ends replies with CR LF; CR and LF are
+/// treated alike and blank lines are skipped.
+nonisolated struct LineBuffer {
+    private var bytes: [UInt8] = []
+
+    mutating func append(_ newBytes: some Sequence<UInt8>) {
+        bytes += newBytes
+    }
+
+    /// Pulls out the next non-empty line, or nil if no complete line has arrived.
+    mutating func takeLine() -> String? {
+        while let end = bytes.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+            let line = bytes[..<end]
+            bytes.removeSubrange(...end)
+            if !line.isEmpty { return String(decoding: line, as: UTF8.self) }
+        }
+        return nil
     }
 }

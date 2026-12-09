@@ -20,6 +20,8 @@ final class ConfigEditor {
 
     var config = CreatureConfig()
     private(set) var fileURL: URL?
+    /// Where the configuration came from, for the window's subtitle.
+    private(set) var source = "Not saved"
 
     var isImporting = false
     var isExporting = false
@@ -38,6 +40,14 @@ final class ConfigEditor {
     func newConfiguration() {
         config = CreatureConfig()
         fileURL = nil
+        source = "Not saved"
+    }
+
+    /// Replaces the form with a configuration read off a chip.
+    func loadFromChip(_ chipConfig: CreatureConfig) {
+        config = chipConfig
+        fileURL = nil
+        source = "Read from chip"
     }
 
     // MARK: Opening
@@ -50,6 +60,7 @@ final class ConfigEditor {
             let bytes = try [UInt8](Data(contentsOf: url))
             config = try EEPROMImage.decode(bytes)
             fileURL = url
+            source = url.lastPathComponent
             logger.info("Opened \(url.lastPathComponent, privacy: .public) (\(bytes.count) bytes)")
         } catch {
             logger.error("Couldn't open \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
@@ -92,7 +103,10 @@ final class ConfigEditor {
         switch result {
         case .success(let url):
             logger.info("Exported \(url.path, privacy: .public)")
-            if exportContentType == .eepromImage { fileURL = url }
+            if exportContentType == .eepromImage {
+                fileURL = url
+                source = url.lastPathComponent
+            }
         case .failure(let error):
             if (error as? CocoaError)?.code == .userCancelled { return }
             alert = Alert(title: "Couldn't save the file", message: error.localizedDescription)

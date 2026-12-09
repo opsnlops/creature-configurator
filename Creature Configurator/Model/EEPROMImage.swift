@@ -215,6 +215,37 @@ nonisolated enum EEPROMImage {
         return config
     }
 
+    // MARK: Reading a chip
+
+    /// Given the first bytes of a chip, how many bytes the image needs read so far: the full length
+    /// through the next length byte or string that's past the end of `prefix`. Returns nil when
+    /// `prefix` already holds the whole image (it ends in an erased or zero length byte after the
+    /// required strings), or when it isn't a configuration at all.
+    static func nextReadLength(after prefix: [UInt8]) -> Int? {
+        guard prefix.count >= EEPROMLayout.headerSize,
+              Array(prefix[0..<4]) == EEPROMLayout.magic else { return nil }
+
+        var offset = EEPROMLayout.headerSize
+        var field = 0 // 0-2 are serial, product, manufacturer; then custom strings
+        while offset < EEPROMLayout.maxImageSize {
+            guard offset < prefix.count else { return offset + 1 } // need this length byte
+            let length = Int(prefix[offset])
+            let isRequired = field < 3
+            if length == 0xFF {
+                if !isRequired { return nil } // erased: no more custom strings
+                offset += 1                   // an erased required string reads as empty
+            } else if length == 0, !isRequired {
+                return nil
+            } else {
+                let end = offset + 1 + length
+                if end > prefix.count { return min(end, EEPROMLayout.maxImageSize) }
+                offset = end
+            }
+            field += 1
+        }
+        return nil
+    }
+
     // MARK: C source
 
     /// The image as a C array, for building it into firmware.

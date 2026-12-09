@@ -2,7 +2,7 @@ import Foundation
 import Observation
 
 /// The programmer as the UI sees it: which ports exist, which one is selected, and how the
-/// current or last programming run went.
+/// current or last programming or reading run went.
 @Observable
 final class ProgrammerModel {
 
@@ -10,6 +10,8 @@ final class ProgrammerModel {
         case idle
         case running(ProgrammingStep)
         case succeeded(productName: String, byteCount: Int, at: Date)
+        case reading(known: Int, length: Int)
+        case readSucceeded(productName: String, byteCount: Int, at: Date)
         case failed(ProgrammerError, during: ProgrammingStep?)
     }
 
@@ -25,8 +27,12 @@ final class ProgrammerModel {
 
     var selectedDevice: SerialDevice? { devices.first { $0.path == selectedPath } }
 
+    /// Programming or reading: something that can be cancelled.
     var isRunning: Bool {
-        if case .running = phase { true } else { false }
+        switch phase {
+        case .running, .reading: true
+        default: false
+        }
     }
 
     var isBusy: Bool { isRunning || isIdentifying }
@@ -35,7 +41,7 @@ final class ProgrammerModel {
     private var programTask: Task<Void, Never>?
     private var identifiedPath: String?
     private static let selectedPathKey = "programmerSerialPort"
-    private static let maxLogEntries = 500
+    private static let maxLogEntries = 2_000 // a read takes ~6 lines per byte
 
     init() {
         selectedPath = UserDefaults.standard.string(forKey: Self.selectedPathKey)
@@ -130,6 +136,48 @@ final class ProgrammerModel {
         }
     }
 
+    /// Reads the configuration off the chip in the programmer and hands it to `apply`.
+    /// Never writes to the chip.
+    func readChip(then apply: @escaping (CreatureConfig) -> Void) {
+        guard !isBusy else { return }
+        guard let path = selectedPath, selectedDevice != nil else {
+            phase = .failed(.noProgrammerSelected, during: nil)
+            return
+        }
+
+        log.removeAll()
+        phase = .reading(known: 0, length: EEPROMLayout.headerSize)
+        programTask = Task {
+            do throws(ProgrammerError) {
+                let (info, bytes) = try await withEventStream { events async throws(ProgrammerError) in
+                    try await service.readImage(path: path, events: events)
+                }
+                self.info = info
+                infoError = nil
+                identifiedPath = path
+                let config = try Self.decodeChip(bytes)
+                apply(config)
+                phase = .readSucceeded(productName: config.productName, byteCount: bytes.count, at: .now)
+            } catch {
+                phase = .failed(error, during: nil)
+            }
+        }
+    }
+
+    nonisolated static func decodeChip(_ bytes: [UInt8]) throws(ProgrammerError) -> CreatureConfig {
+        if bytes.allSatisfy({ $0 == 0xFF }) {
+            throw .invalidImage("The chip is blank.")
+        }
+        do {
+            return try EEPROMImage.decode(bytes)
+        } catch .badMagic(let start) {
+            throw .invalidImage("The chip doesn't hold a creature configuration. It starts with \(start.hexString) "
+                                + "instead of \"HOP!\". Is it seated?")
+        } catch {
+            throw .invalidImage("Couldn't read the configuration on the chip: \(error.localizedDescription)")
+        }
+    }
+
     func cancel() {
         programTask?.cancel()
     }
@@ -164,7 +212,9 @@ final class ProgrammerModel {
     private func apply(_ event: ProgrammerService.Event) {
         switch event {
         case .step(let step):
-            if isRunning { phase = .running(step) }
+            if case .running = phase { phase = .running(step) }
+        case .readProgress(let known, let length):
+            if case .reading = phase { phase = .reading(known: known, length: length) }
         case .log(let entry):
             log.append(entry)
             if log.count > Self.maxLogEntries { log.removeFirst(log.count - Self.maxLogEntries) }

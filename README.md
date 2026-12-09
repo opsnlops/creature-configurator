@@ -8,6 +8,7 @@ Requires macOS 27 and Xcode 27.
 
 - Fill in the form. Problems show up under each section as you type, and the **Image** section shows how much of the 60 bytes the controller reads at boot you've used.
 - **Program EEPROM** (⌘B) finds the programmer by its USB ID (0666:0010), then loads, burns and verifies the image in one go. The serial log in the inspector shows every command and reply.
+- **Read from Chip** (⌘R) loads the configuration on the chip into the form, without writing to it. The firmware has no read command, so the app loads a guess and runs `V`, which reports the first byte that differs and its value on the chip, and repeats until `V` passes. A typical config reads in about a second.
 - **Export** saves a `.bin` (for Serial.app) or a C array. **Open** (⌘O), or drag a `.bin` onto the window, reads one back.
 
 ## Limits the firmware imposes

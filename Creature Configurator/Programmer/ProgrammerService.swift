@@ -8,6 +8,7 @@ actor ProgrammerService {
 
     enum Event: Sendable {
         case step(ProgrammingStep)
+        case readProgress(known: Int, length: Int)
         case log(ProgrammerLogEntry)
     }
 
@@ -31,6 +32,18 @@ actor ProgrammerService {
             let info = try client.connect()
             try client.program(image) { events(.step($0)) }
             return info
+        }
+    }
+
+    /// Reads the configuration image off the chip. Read-only: it never sends `B`.
+    func readImage(path: String,
+                   events: @escaping @Sendable (Event) -> Void) throws(ProgrammerError) -> (ProgrammerInfo, [UInt8]) {
+        try withClient(path: path, events: events) { client throws(ProgrammerError) in
+            let info = try client.connect()
+            let bytes = try client.readImage { known, length in
+                events(.readProgress(known: known, length: length))
+            }
+            return (info, bytes)
         }
     }
 
