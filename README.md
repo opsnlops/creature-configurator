@@ -1,6 +1,25 @@
 # Creature Configurator
 
-This application generates the config that gets burned into the EEPROM of something from April's Creature Workshop.
+This application generates the config that gets burned into the EEPROM of something from April's Creature Workshop, and burns it with the I2C EEPROM Programmer (creature-controller `firmware/src/programmer`).
+
+Requires macOS 27 and Xcode 27.
+
+## Using it
+
+- Fill in the form. Problems show up under each section as you type, and the **Image** section shows how much of the 60 bytes the controller reads at boot you've used.
+- **Program EEPROM** (⌘B) finds the programmer by its USB ID (0666:0010), then loads, burns and verifies the image in one go. The serial log in the inspector shows every command and reply.
+- **Read from Chip** (⌘R) loads the configuration on the chip into the form, without writing to it. The firmware has no read command, so the app loads a guess and runs `V`, which reports the first byte that differs and its value on the chip, and repeats until `V` passes. A typical config reads in about a second.
+- **Export** saves a `.bin` (for Serial.app) or a C array. **Open** (⌘O), or drag a `.bin` onto the window, reads one back.
+
+## Limits the firmware imposes
+
+- Serial number and product name: at most 15 ASCII characters each; manufacturer: at most 31 (`usb_descriptors.c`).
+- The controller reads only the first **60 bytes** at boot (`eeprom.c`). The serial number, product name and manufacturer must end inside them; custom strings past byte 60 are stored but never read.
+- The top 256 bytes of the 32 KB chip hold the power-on-hours odometer; the programmer won't burn over them.
+
+## Talking to the programmer by hand
+
+If you use Serial.app instead: end commands with LF only (not CR LF; after `L<n>` the LF would become the image's first byte), and never send ESC between `L` and `B`. ESC wipes the loaded image but keeps its size, so `B` would burn zeros and `V` would happily verify them.
 
 ## Configuration File Format
 
