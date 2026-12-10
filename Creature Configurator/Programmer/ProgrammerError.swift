@@ -51,6 +51,8 @@ nonisolated enum ProgrammerError: LocalizedError, Equatable, Sendable {
             "Unplug the programmer, plug it back in, and try again."
         case .verifyFailed:
             "Check the EEPROM is seated in the socket and try again."
+        case .rejected(_, let message) where message.contains("I2C"):
+            "Check the EEPROM is seated in the socket, the right way round, and try again."
         default:
             nil
         }

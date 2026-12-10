@@ -4,6 +4,9 @@ import Foundation
 /// A byte-for-byte model of the programmer firmware's shell (creature-controller
 /// `firmware/src/programmer/shell.c`, `tud_cdc_rx_cb` and `handle_shell_command`), including its sharp
 /// edges: ESC wipes the loaded image but keeps its size, and a load in progress swallows everything.
+///
+/// By default it behaves like the firmware on creature-controller `main` as of 2026-12-09. The flags
+/// below turn on the later changes: `D` (creature-controller#57) and ESC discarding the image (#56).
 final class FirmwareSimulator: SerialTransport {
 
     enum State { case idle, filling, error }
@@ -25,6 +28,12 @@ final class FirmwareSimulator: SerialTransport {
     var chatter: [String] = []
     /// When set, `L` is refused with this message.
     var loadRejection: String?
+    /// Has the `D` (dump) command (creature-controller#57).
+    var supportsDump = false
+    /// ESC also forgets the loaded image's size, so `B` and `V` refuse afterwards (creature-controller#56).
+    var escClearsImage = false
+    /// No chip in the socket: every I2C transaction is NAKed.
+    var chipMissing = false
 
     private(set) var sentCommands: [String] = []
     private(set) var rawWrites: [[UInt8]] = []
@@ -84,6 +93,7 @@ final class FirmwareSimulator: SerialTransport {
     private func resetIncoming() {
         incoming = [UInt8](repeating: 0, count: incoming.count)
         incomingIndex = 0
+        if escClearsImage { programSize = 0 }
     }
 
     private func handle(_ command: String) {
@@ -105,8 +115,8 @@ final class FirmwareSimulator: SerialTransport {
                 reply("ERR Size too large: \(size) (max is \(incoming.count))")
                 return
             }
-            programSize = size
             resetIncoming()
+            programSize = size
             state = .filling
             reply("GO_AHEAD")
         case "B":
@@ -115,20 +125,66 @@ final class FirmwareSimulator: SerialTransport {
                 reply("ERR Image would overwrite reserved hours region")
                 return
             }
+            guard !chipMissing else { reply("ERR I2C write failed at 0x0000 (no ACK from 0x50?)"); return }
             for address in 0..<programSize where address != stuckAddress {
                 eeprom[address] = incoming[address]
             }
             reply("OK")
         case "V":
             guard programSize > 0 else { reply("ERR No data to verify!"); return }
+            guard !chipMissing else { reply("ERR I2C read failed at 0x0000 (no ACK from 0x50?)"); return }
             for address in 0..<programSize where eeprom[address] != incoming[address] {
                 reply(String(format: "ERR Mismatch at byte %d: expected 0x%02X, got 0x%02X",
                                       address, incoming[address], eeprom[address]))
                 return
             }
             reply("OK Data verified successfully!")
+        case "D" where supportsDump:
+            dump(arguments: String(command.dropFirst()))
         default:
             reply("ERR Unknown command: \(command) (use H for help)")
         }
+    }
+
+    /// `D`, `D<start>` or `D<start>,<length>`, decimal or 0x hex (`parse_dump_range`, `dump_eeprom`).
+    private func dump(arguments: String) {
+        func number(_ text: Substring) -> Int? {
+            text.hasPrefix("0x") ? Int(text.dropFirst(2), radix: 16) : Int(text)
+        }
+        let parts = arguments.split(separator: ",", omittingEmptySubsequences: false)
+        let start: Int
+        if arguments.isEmpty {
+            start = 0
+        } else if let parsed = number(parts[0]) {
+            start = parsed
+        } else {
+            reply("ERR Start address is not a number")
+            return
+        }
+        guard start < eeprom.count else {
+            reply(String(format: "ERR Start 0x%04X is past the end of the EEPROM (0x%04X bytes)", start, eeprom.count))
+            return
+        }
+        var length = eeprom.count - start
+        if parts.count > 1 {
+            guard let parsed = number(parts[1]) else { reply("ERR Length is not a number"); return }
+            guard parsed > 0 else { reply("ERR Length is zero"); return }
+            guard parsed <= eeprom.count - start else {
+                reply(String(format: "ERR Range runs past the end of the EEPROM (0x%04X bytes)", eeprom.count))
+                return
+            }
+            length = parsed
+        }
+
+        reply(String(format: "DUMP 0x%04X %d", start, length))
+        guard !chipMissing else {
+            reply(String(format: "ERR I2C read failed at 0x%04X (no ACK from 0x50?)", start))
+            return
+        }
+        for lineStart in stride(from: start, to: start + length, by: 32) {
+            let bytes = eeprom[lineStart..<min(lineStart + 32, start + length)]
+            reply(String(format: "0x%04X:", lineStart) + bytes.map { String(format: " %02X", $0) }.joined())
+        }
+        reply("OK Dumped \(length) bytes")
     }
 }

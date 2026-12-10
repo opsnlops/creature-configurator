@@ -41,7 +41,7 @@ final class ProgrammerModel {
     private var programTask: Task<Void, Never>?
     private var identifiedPath: String?
     private static let selectedPathKey = "programmerSerialPort"
-    private static let maxLogEntries = 2_000 // a read takes ~6 lines per byte
+    private static let maxLogEntries = 2_000 // reading without D takes ~6 lines per byte
 
     init() {
         selectedPath = UserDefaults.standard.string(forKey: Self.selectedPathKey)
