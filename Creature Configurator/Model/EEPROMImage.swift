@@ -217,33 +217,41 @@ nonisolated enum EEPROMImage {
 
     // MARK: Reading a chip
 
-    /// Given the first bytes of a chip, how many bytes the image needs read so far: the full length
-    /// through the next length byte or string that's past the end of `prefix`. Returns nil when
-    /// `prefix` already holds the whole image (it ends in an erased or zero length byte after the
-    /// required strings), or when it isn't a configuration at all.
-    static func nextReadLength(after prefix: [UInt8]) -> Int? {
-        guard prefix.count >= EEPROMLayout.headerSize,
-              Array(prefix[0..<4]) == EEPROMLayout.magic else { return nil }
+    /// How much of a chip's contents a configuration image covers, given the bytes read so far.
+    enum Extent: Equatable {
+        /// The image goes on past what's been read: read at least this many bytes in all.
+        case needs(Int)
+        /// The image is this many bytes long. The byte after it (if read) is the 0xFF or 0x00
+        /// that ends the custom strings.
+        case complete(Int)
+        /// The first bytes aren't a configuration header.
+        case notAnImage
+    }
+
+    /// Follows the image's length bytes through `prefix` to see whether it holds the whole image.
+    static func extent(of prefix: [UInt8]) -> Extent {
+        guard prefix.count >= EEPROMLayout.headerSize else { return .needs(EEPROMLayout.headerSize) }
+        guard Array(prefix[0..<4]) == EEPROMLayout.magic else { return .notAnImage }
 
         var offset = EEPROMLayout.headerSize
         var field = 0 // 0-2 are serial, product, manufacturer; then custom strings
         while offset < EEPROMLayout.maxImageSize {
-            guard offset < prefix.count else { return offset + 1 } // need this length byte
+            guard offset < prefix.count else { return .needs(offset + 1) } // need this length byte
             let length = Int(prefix[offset])
             let isRequired = field < 3
             if length == 0xFF {
-                if !isRequired { return nil } // erased: no more custom strings
-                offset += 1                   // an erased required string reads as empty
+                if !isRequired { return .complete(offset) } // erased: no more custom strings
+                offset += 1                               // an erased required string reads as empty
             } else if length == 0, !isRequired {
-                return nil
+                return .complete(offset)
             } else {
                 let end = offset + 1 + length
-                if end > prefix.count { return min(end, EEPROMLayout.maxImageSize) }
+                if end > prefix.count { return .needs(min(end, EEPROMLayout.maxImageSize)) }
                 offset = end
             }
             field += 1
         }
-        return nil
+        return .complete(EEPROMLayout.maxImageSize)
     }
 
     // MARK: C source

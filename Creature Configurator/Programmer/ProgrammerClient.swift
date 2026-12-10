@@ -124,14 +124,120 @@ nonisolated struct ProgrammerClient {
 
     /// Reads the configuration image off the chip without writing to it.
     ///
-    /// The firmware has no read command, but `V` compares the loaded buffer with the chip and reports
-    /// the first byte that differs, *including the chip's value*. So this loads a guess, runs `V`, fixes
-    /// the byte it names, and repeats until `V` says OK. Every byte before the reported one is known to
-    /// match, so each round settles at least one byte, and guesses of 0xFF (erased) come free. Once a
-    /// prefix is known, the image's own length bytes say how much more to read.
+    /// Uses the programmer's `D` (dump) command when it has one, reading the image in short ranges and
+    /// following its length bytes to know when to stop. Firmware without `D` answers
+    /// `ERR Unknown command`, and then this falls back to `readImageByVerifying`.
     ///
-    /// `onProgress` gets the number of bytes known so far and the current read length.
+    /// `onProgress` gets the number of bytes read so far and how many the read is heading for.
     func readImage(onProgress: (_ known: Int, _ length: Int) -> Void = { _, _ in }) throws(ProgrammerError) -> [UInt8] {
+        if let bytes = try readImageByDumping(onProgress: onProgress) {
+            note("Read \(bytes.count) bytes from the chip")
+            return bytes
+        }
+        note("This programmer has no D command; reading with V instead (update its firmware for faster reads)")
+        return try readImageByVerifying(onProgress: onProgress)
+    }
+
+    /// How much to dump at a time. A whole config usually fits in the first range.
+    static let dumpChunkSize = 256
+
+    /// Returns nil if the programmer doesn't know `D`.
+    private func readImageByDumping(onProgress: (Int, Int) -> Void) throws(ProgrammerError) -> [UInt8]? {
+        var bytes: [UInt8] = []
+        var target = Self.dumpChunkSize
+
+        while true {
+            onProgress(bytes.count, target)
+            try checkCancellation()
+            guard let chunk = try dump(start: bytes.count, length: target - bytes.count) else {
+                guard bytes.isEmpty else { throw .unexpectedReply("D stopped working partway through the read") }
+                return nil
+            }
+            bytes += chunk
+
+            switch EEPROMImage.extent(of: bytes) {
+            case .needs(let count):
+                target = min(max(count, bytes.count + Self.dumpChunkSize), EEPROMLayout.maxImageSize)
+            case .complete(let length):
+                onProgress(length, length)
+                return Array(bytes.prefix(length))
+            case .notAnImage:
+                onProgress(EEPROMLayout.headerSize, EEPROMLayout.headerSize)
+                return Array(bytes.prefix(EEPROMLayout.headerSize))
+            }
+        }
+    }
+
+    /// Sends `D<start>,<length>` and collects the bytes. Returns nil if the programmer doesn't know `D`.
+    ///
+    /// The reply is a `DUMP 0x0000 <length>` line, hex lines of 32 bytes (`0x0000: 48 4F 50 …`), then
+    /// `OK Dumped <length> bytes`, or an `ERR …` line in place of the OK.
+    func dump(start: Int, length: Int) throws(ProgrammerError) -> [UInt8]? {
+        let command = "D\(start),\(length)"
+        try sendCommand(command)
+
+        var bytes: [UInt8] = []
+        var sawHeader = false
+        while true {
+            // Each line arrives within a few milliseconds; the timeout is per line, not per dump.
+            guard let line = try transport.readLine(timeout: replyTimeout) else {
+                throw .timeout(waitingFor: "the rest of the dump (\(bytes.count) of \(length) bytes)")
+            }
+            log(.init(kind: .received, text: line))
+
+            if line.hasPrefix("ERR") {
+                let message = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                if message.hasPrefix("Unknown command") { return nil }
+                throw .rejected(command: command, message: message)
+            }
+            switch Self.parseDumpLine(line) {
+            case .header(let headerStart, let headerLength):
+                guard headerStart == start, headerLength == length else {
+                    throw .unexpectedReply(line)
+                }
+                sawHeader = true
+            case .data(let address, let data):
+                guard sawHeader, address == start + bytes.count else { throw .unexpectedReply(line) }
+                bytes += data
+            case .other where line.hasPrefix("OK"):
+                guard sawHeader, bytes.count == length else {
+                    throw .unexpectedReply("\(line) after \(bytes.count) of \(length) bytes")
+                }
+                return bytes
+            case .other:
+                continue // a banner or stray line
+            }
+        }
+    }
+
+    enum DumpLine: Equatable {
+        case header(start: Int, length: Int)
+        case data(address: Int, bytes: [UInt8])
+        case other
+    }
+
+    /// Parses one line of `D` output (`shell.c` `dump_eeprom()`).
+    static func parseDumpLine(_ line: String) -> DumpLine {
+        if let match = line.wholeMatch(of: /DUMP 0x([0-9A-Fa-f]+) (\d+)/),
+           let start = Int(match.1, radix: 16), let length = Int(match.2) {
+            return .header(start: start, length: length)
+        }
+        if let match = line.wholeMatch(of: /0x([0-9A-Fa-f]+):((?: [0-9A-Fa-f]{2})+)/),
+           let address = Int(match.1, radix: 16) {
+            let bytes = match.2.split(separator: " ").compactMap { UInt8($0, radix: 16) }
+            return .data(address: address, bytes: bytes)
+        }
+        return .other
+    }
+
+    /// Reads the image with `V`, for firmware without `D`.
+    ///
+    /// `V` compares the loaded buffer with the chip and reports the first byte that differs,
+    /// *including the chip's value*. So this loads a guess, runs `V`, fixes the byte it names, and
+    /// repeats until `V` says OK. Every byte before the reported one is known to match, so each round
+    /// settles at least one byte, and guesses of 0xFF (erased) come free. Roughly one round trip per
+    /// byte, so about a second for a typical config.
+    func readImageByVerifying(onProgress: (_ known: Int, _ length: Int) -> Void = { _, _ in }) throws(ProgrammerError) -> [UInt8] {
         var bytes = [UInt8](repeating: 0xFF, count: EEPROMLayout.headerSize)
         var known = 0
 
@@ -150,17 +256,16 @@ nonisolated struct ProgrammerClient {
             }
 
             known = bytes.count
-            guard let next = EEPROMImage.nextReadLength(after: bytes), next > bytes.count else {
-                // The last byte read is the 0xFF or 0x00 that ends the custom strings, not part of the image.
-                if bytes.count > EEPROMLayout.headerSize, Array(bytes.prefix(4)) == EEPROMLayout.magic,
-                   let last = bytes.last, last == 0xFF || last == 0x00 {
-                    bytes.removeLast()
-                }
+            switch EEPROMImage.extent(of: bytes) {
+            case .needs(let count):
+                bytes += [UInt8](repeating: 0xFF, count: count - bytes.count)
+            case .complete(let length):
+                onProgress(length, length)
+                return Array(bytes.prefix(length))
+            case .notAnImage:
                 onProgress(bytes.count, bytes.count)
-                note("Read \(bytes.count) bytes from the chip")
                 return bytes
             }
-            bytes += [UInt8](repeating: 0xFF, count: next - bytes.count)
         }
     }
 
